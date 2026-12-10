@@ -24,16 +24,18 @@ export function warnBelowBytes(totalBytes: number): number {
 
 export interface UnusedImages {
   count: number;
-  /** Space removing them would free, at least. */
-  bytesAtLeast: number;
+  /** About the space removing them would free. */
+  bytes: number;
 }
 
 /**
- * The images no container uses, and a lower bound on the space removing
- * them would free: the sum of what each holds that no other image shares.
- * Layers they share only among themselves would go too, so the real figure
- * can only be higher. Null when the report is not in the expected shape, or
- * the runtime did not compute the counts (Docker reports -1 then).
+ * The images no container uses, and about the space removing them would
+ * free: the sum of what each holds that no other image shares. An estimate
+ * both ways: layers they share only among themselves would go too, while
+ * podman finds shared layers through image links, so a base two of them
+ * share without an image of its own counts twice. Null when the report is
+ * not in the expected shape, or the runtime did not compute the counts
+ * (Docker reports -1 then).
  */
 export function unusedImages(df: unknown): UnusedImages | null {
   const images = (df as { Images?: unknown } | null)?.Images;
@@ -60,9 +62,9 @@ export function unusedImages(df: unknown): UnusedImages | null {
   }
   // An image is listed once per tag; one row in use means it is in use.
   for (const id of inUse) unused.delete(id);
-  let bytesAtLeast = 0;
-  for (const own of unused.values()) bytesAtLeast += own;
-  return { count: unused.size, bytesAtLeast };
+  let bytes = 0;
+  for (const own of unused.values()) bytes += own;
+  return { count: unused.size, bytes };
 }
 
 async function readUnusedImages(): Promise<UnusedImages | null> {
@@ -87,7 +89,22 @@ export interface DiskProbeDeps {
   readUnusedImages: () => Promise<UnusedImages | null>;
 }
 
-const defaultDeps: DiskProbeDeps = { statfs, readUnusedImages };
+/**
+ * `fn`, sharing one call among callers while it runs. A report that hangs
+ * past the probe's deadline is not cancelled, so later probes join it
+ * rather than piling up requests of their own.
+ */
+export function singleFlight<T>(fn: () => Promise<T>): () => Promise<T> {
+  let running: Promise<T> | undefined;
+  return () => {
+    running ??= fn().finally(() => {
+      running = undefined;
+    });
+    return running;
+  };
+}
+
+const defaultDeps: DiskProbeDeps = { statfs, readUnusedImages: singleFlight(readUnusedImages) };
 
 export async function probeDisk(deps: DiskProbeDeps = defaultDeps): Promise<ProbeResult> {
   const t0 = Date.now();
@@ -111,7 +128,7 @@ export async function probeDisk(deps: DiskProbeDeps = defaultDeps): Promise<Prob
         : null;
     const unusedNote =
       unused && unused.count > 0
-        ? `; images no container uses hold at least ${fmt(unused.bytesAtLeast)} (${unused.count} image${unused.count === 1 ? '' : 's'})`
+        ? `; images no container uses hold about ${fmt(unused.bytes)} (${unused.count} image${unused.count === 1 ? '' : 's'})`
         : '';
     return {
       id: 'disk',
@@ -123,9 +140,7 @@ export async function probeDisk(deps: DiskProbeDeps = defaultDeps): Promise<Prob
         totalBytes: total,
         warnBelowBytes: warnBelow,
         mount: DATA_DIR,
-        ...(unused
-          ? { unusedImageCount: unused.count, unusedImageBytesAtLeast: unused.bytesAtLeast }
-          : {}),
+        ...(unused ? { unusedImageCount: unused.count, unusedImageBytes: unused.bytes } : {}),
       },
       durationMs: Date.now() - t0,
     };

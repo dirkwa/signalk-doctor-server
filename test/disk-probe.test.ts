@@ -1,5 +1,11 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { probeDisk, unusedImages, warnBelowBytes, type DiskProbeDeps } from '../src/probes/disk.js';
+import {
+  probeDisk,
+  singleFlight,
+  unusedImages,
+  warnBelowBytes,
+  type DiskProbeDeps,
+} from '../src/probes/disk.js';
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -37,7 +43,7 @@ describe('unusedImages', () => {
         { Id: 'old-b', Size: GIB, SharedSize: 0, Containers: 0 },
       ],
     });
-    expect(r).toEqual({ count: 2, bytesAtLeast: 3 * GIB });
+    expect(r).toEqual({ count: 2, bytes: 3 * GIB });
   });
 
   it('counts an image listed once per tag only once, and not at all when one row is in use', () => {
@@ -49,7 +55,7 @@ describe('unusedImages', () => {
         { Id: 'run', Size: 2 * GIB, SharedSize: 0, Containers: 1 },
       ],
     });
-    expect(r).toEqual({ count: 1, bytesAtLeast: GIB });
+    expect(r).toEqual({ count: 1, bytes: GIB });
   });
 
   it('gives up on counts the runtime did not compute, or on an unexpected shape', () => {
@@ -77,13 +83,13 @@ describe('probeDisk', () => {
   it('warns below a tenth of the disk and says what unused images hold', async () => {
     const r = await probeDisk({
       statfs: disk(2),
-      readUnusedImages: async () => ({ count: 3, bytesAtLeast: 1.5 * GIB }),
+      readUnusedImages: async () => ({ count: 3, bytes: 1.5 * GIB }),
     });
     expect(r.status).toBe('warn');
     expect(r.message).toBe(
-      '2.00 GiB free of 32.00 GiB; images no container uses hold at least 1.50 GiB (3 images)',
+      '2.00 GiB free of 32.00 GiB; images no container uses hold about 1.50 GiB (3 images)',
     );
-    expect(r.details).toMatchObject({ unusedImageCount: 3, unusedImageBytesAtLeast: 1.5 * GIB });
+    expect(r.details).toMatchObject({ unusedImageCount: 3, unusedImageBytes: 1.5 * GIB });
   });
 
   it('keeps its verdict when the image report fails', async () => {
@@ -113,5 +119,26 @@ describe('probeDisk', () => {
       readUnusedImages: async () => null,
     });
     expect(r.status).toBe('unknown');
+  });
+});
+
+describe('singleFlight', () => {
+  it('shares one running call, and starts a new one after it settles', async () => {
+    let finish: (v: number) => void = () => undefined;
+    const fn = vi.fn(
+      () =>
+        new Promise<number>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const once = singleFlight(fn);
+    const a = once();
+    const b = once();
+    expect(fn).toHaveBeenCalledTimes(1);
+    finish(7);
+    expect(await a).toBe(7);
+    expect(await b).toBe(7);
+    void once();
+    expect(fn).toHaveBeenCalledTimes(2);
   });
 });
