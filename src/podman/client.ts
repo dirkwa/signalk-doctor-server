@@ -27,9 +27,21 @@ async function pickSocket(): Promise<string | null> {
   return null;
 }
 
+// A /version that never answers would leave every caller of resolveRuntime()
+// waiting on the shared detection. Past this, the request is aborted and the
+// socket path decides, as on any other failure. Generous, because podman's
+// /version is slow on a busy Pi (see the cache note below).
+const VERSION_TIMEOUT_MS = 30_000;
+let versionTimeoutMs = VERSION_TIMEOUT_MS;
+
+/** dockerode's `version()` passes an `abortSignal` on to the request; its
+ *  type declarations leave the options out. */
+type VersionWithOptions = (opts: { abortSignal: AbortSignal }) => Promise<Docker.DockerVersion>;
+
 async function detectKind(client: Docker, socketPath: string): Promise<RuntimeKind> {
   try {
-    const v = await client.version();
+    const version = (client.version as unknown as VersionWithOptions).bind(client);
+    const v = await version({ abortSignal: AbortSignal.timeout(versionTimeoutMs) });
     const components = (v as { Components?: Array<{ Name?: string }> }).Components ?? [];
     if (components.some((c) => /podman/i.test(c.Name ?? ''))) return 'podman';
     if (v.Platform?.Name && /podman/i.test(v.Platform.Name)) return 'podman';
@@ -86,6 +98,12 @@ export async function resolveRuntime(): Promise<ResolvedRuntime | null> {
 export function __resetRuntimeCacheForTests(): void {
   cachedRuntime = null;
   inFlight = null;
+  versionTimeoutMs = VERSION_TIMEOUT_MS;
+}
+
+/** Test-only: shorten the /version timeout. */
+export function __setVersionTimeoutForTests(ms: number): void {
+  versionTimeoutMs = ms;
 }
 
 export async function safe<T>(
