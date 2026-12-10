@@ -67,11 +67,18 @@ export function unusedImages(df: unknown): UnusedImages | null {
   return { count: unused.size, bytes };
 }
 
-async function readUnusedImages(): Promise<UnusedImages | null> {
+/** dockerode's `df()` passes an `abortSignal` on to the request; its type
+ *  declarations leave the options out. */
+type DfWithOptions = (opts: { abortSignal: AbortSignal }) => Promise<unknown>;
+
+export async function readUnusedImages(): Promise<UnusedImages | null> {
   const rt = await resolveRuntime();
   if (!rt) return null;
-  const df = await safe(() => rt.client.df());
-  return df.ok ? unusedImages(df.value) : null;
+  // Aborted rather than left hanging, so it settles and frees whatever waits
+  // on it.
+  const df = (rt.client.df as unknown as DfWithOptions).bind(rt.client);
+  const report = await safe(() => df({ abortSignal: AbortSignal.timeout(DF_TIMEOUT_MS) }));
+  return report.ok ? unusedImages(report.value) : null;
 }
 
 function within<T>(promise: Promise<T>, ms: number): Promise<T | null> {
@@ -90,9 +97,9 @@ export interface DiskProbeDeps {
 }
 
 /**
- * `fn`, sharing one call among callers while it runs. A report that hangs
- * past the probe's deadline is not cancelled, so later probes join it
- * rather than piling up requests of their own.
+ * `fn`, sharing one call among callers while it runs, so probes that come
+ * while a slow report is still running join it rather than adding requests
+ * of their own.
  */
 export function singleFlight<T>(fn: () => Promise<T>): () => Promise<T> {
   let running: Promise<T> | undefined;
