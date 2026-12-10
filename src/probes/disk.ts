@@ -71,13 +71,29 @@ export function unusedImages(df: unknown): UnusedImages | null {
  *  declarations leave the options out. */
 type DfWithOptions = (opts: { abortSignal: AbortSignal }) => Promise<unknown>;
 
-export async function readUnusedImages(): Promise<UnusedImages | null> {
-  const rt = await resolveRuntime();
+/** `promise`, or null once `signal` aborts. */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => resolve(null);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+/**
+ * The unused images, or null. One deadline covers finding the runtime and
+ * the report, so this settles in time even when either hangs, and frees
+ * whatever waits on it. The report request is aborted at the deadline.
+ */
+export async function readUnusedImages(
+  timeoutMs: number = DF_TIMEOUT_MS,
+): Promise<UnusedImages | null> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const rt = await untilAborted(resolveRuntime(), signal);
   if (!rt) return null;
-  // Aborted rather than left hanging, so it settles and frees whatever waits
-  // on it.
   const df = (rt.client.df as unknown as DfWithOptions).bind(rt.client);
-  const report = await safe(() => df({ abortSignal: AbortSignal.timeout(DF_TIMEOUT_MS) }));
+  const report = await safe(() => df({ abortSignal: signal }));
   return report.ok ? unusedImages(report.value) : null;
 }
 
@@ -111,7 +127,10 @@ export function singleFlight<T>(fn: () => Promise<T>): () => Promise<T> {
   };
 }
 
-const defaultDeps: DiskProbeDeps = { statfs, readUnusedImages: singleFlight(readUnusedImages) };
+const defaultDeps: DiskProbeDeps = {
+  statfs,
+  readUnusedImages: singleFlight(() => readUnusedImages()),
+};
 
 export async function probeDisk(deps: DiskProbeDeps = defaultDeps): Promise<ProbeResult> {
   const t0 = Date.now();

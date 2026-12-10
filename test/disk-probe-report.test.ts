@@ -1,8 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 
 const df = vi.fn();
+let runtime: () => Promise<unknown> = async () => ({
+  client: { df },
+  socketPath: '/s',
+  kind: 'podman',
+});
 vi.mock('../src/podman/client.js', () => ({
-  resolveRuntime: async () => ({ client: { df }, socketPath: '/s', kind: 'podman' }),
+  resolveRuntime: () => runtime(),
   safe: async (fn: () => Promise<unknown>) => {
     try {
       return { ok: true, value: await fn() };
@@ -25,5 +30,17 @@ describe('readUnusedImages', () => {
   it('settles with nothing when the report is aborted', async () => {
     df.mockRejectedValueOnce(new DOMException('aborted', 'TimeoutError'));
     expect(await readUnusedImages()).toBeNull();
+  });
+
+  it('settles with nothing in time when finding the runtime hangs', async () => {
+    const saved = runtime;
+    runtime = () => new Promise(() => undefined);
+    try {
+      const t0 = Date.now();
+      expect(await readUnusedImages(50)).toBeNull();
+      expect(Date.now() - t0).toBeLessThan(1000);
+    } finally {
+      runtime = saved;
+    }
   });
 });
